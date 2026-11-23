@@ -4,6 +4,10 @@
 
 ;;; Code:
 
+(eval-and-compile
+  (let ((parent (file-name-directory (directory-file-name (file-name-directory (or load-file-name (buffer-file-name) default-directory))))))
+    (add-to-list 'load-path parent)))
+
 (require 'ert)
 (require 'org)
 (require 'org-docsgen)
@@ -189,6 +193,82 @@
               (should (string-match-p ":CUSTOM_ID: demo-hello" content))
               (should (string-match-p "Say hello to /NAME/\\." content)))))
       (delete-directory tmp-dir t))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; 5. Reader and rich markup tests
+
+(ert-deftest org-docsgen-test-cross-reference-linking ()
+  "Test internal cross-reference linking for documented symbols."
+  (let ((text "Call ‘car’ or ‘my-target-cmd’ for details.")
+        (doc-symbols '("my-target-cmd" "other-cmd")))
+    ;; ‘my-target-cmd’ is in doc-symbols -> links as [[#my-target-cmd][~my-target-cmd~]]
+    ;; ‘car’ is bound but not in doc-symbols -> code span ~car~
+    (let ((out (org-docsgen--quote-symbol-refs text doc-symbols "source-cmd")))
+      (should (string-match-p "\\[\\[#my-target-cmd\\]\\[~my-target-cmd~\\]\\]" out))
+      (should (string-match-p "~car~" out)))
+    ;; Self-reference should not link to self
+    (let ((out (org-docsgen--quote-symbol-refs "Call ‘my-target-cmd’." doc-symbols "my-target-cmd")))
+      (should (equal out "Call ~my-target-cmd~.")))))
+
+(ert-deftest org-docsgen-test-backtick-snippets ()
+  "Test backtick-quoted code formatting in prose."
+  (should (equal (org-docsgen--backtick-snippets "Set `var-name` to `(fn arg)`.")
+                 "Set ~var-name~ to ~(fn arg)~.")))
+
+(ert-deftest org-docsgen-test-standalone-sexp-paragraph ()
+  "Test detection and formatting of standalone sexp paragraphs."
+  ;; Standalone code paragraph wrapped in #+BEGIN_SRC emacs-lisp
+  (let ((formatted (org-docsgen--format-doc "(setq my-var 123)")))
+    (should (string-match-p "#\\+BEGIN_SRC emacs-lisp\n(setq my-var 123)\n#\\+END_SRC" formatted)))
+  ;; Regular parenthesized note remains plain prose
+  (let ((formatted (org-docsgen--format-doc "This is normal prose.\n\n(Note that this is optional.)")))
+    (should-not (string-match-p "#\\+BEGIN_SRC" formatted))
+    (should (string-match-p "(Note that this is optional\\.)" formatted))))
+
+(ert-deftest org-docsgen-test-keymap-table-formatting ()
+  "Test keymap dump text conversion to an Org table."
+  (let* ((keymap-text "Key             Binding\n\nRET		my-cmd-a\nSPC		my-cmd-b\n")
+         (table (org-docsgen--format-keymap-text keymap-text '("my-cmd-a"))))
+    (should (string-match-p "^\\| Key \\| Binding \\|" table))
+    (should (string-match-p "\\| RET \\| \\[\\[#my-cmd-a\\]\\[~my-cmd-a~\\]\\] \\|" table))
+    (should (string-match-p "\\| SPC \\| ~my-cmd-b~ \\|" table))))
+
+(ert-deftest org-docsgen-test-reader-multiline-and-wrappers ()
+  "Test reader handling of multi-line defuns and wrapper forms."
+  (let ((tmp-dir (make-temp-file "org-docsgen-reader-" t)))
+    (unwind-protect
+        (let* ((el-file (expand-file-name "multi.el" tmp-dir))
+               (el-code (concat
+                         ";;; multi.el --- Test multi -*- lexical-binding: t; -*-\n\n"
+                         ";;; Core Functions\n\n"
+                         ";;;###autoload\n"
+                         "(defun multi-first (alpha\n"
+                         "                     beta\n"
+                         "                     &optional gamma)\n"
+                         "  \"Multi-line defun.\"\n"
+                         "  (list alpha beta gamma))\n\n"
+                         "(when (display-graphic-p)\n"
+                         "  (defun multi-gui-helper ()\n"
+                         "    \"GUI helper.\"\n"
+                         "    t))\n\n"
+                         "(defalias 'multi-alias #'multi-first)\n\n"
+                         "(provide 'multi)\n;;; multi.el ends here\n")))
+          (write-region el-code nil el-file)
+          (let ((sections (org-docsgen--collect-triple-semi (list el-file) 'exported '(variables customs) "multi")))
+            (should (= (length sections) 1))
+            (should (equal (car (nth 0 sections)) "Core Functions"))
+            (let ((sym-names (mapcar #'car (cdr (nth 0 sections)))))
+              (should (member "multi-first" sym-names))
+              (should (member "multi-gui-helper" sym-names))
+              (should (member "multi-alias" sym-names)))))
+      (delete-directory tmp-dir t))))
+
+(ert-deftest org-docsgen-test-markdown-export ()
+  "Test markdown conversion with `org-docsgen-to-markdown'."
+  (let ((org-text "* Heading 1\n\nSome text with ~code~."))
+    (let ((md (org-docsgen-to-markdown org-text)))
+      (should (string-match-p "# Heading 1" md))
+      (should (string-match-p "`code`" md)))))
 
 (provide 'test-org-docsgen)
 ;;; test-org-docsgen.el ends here

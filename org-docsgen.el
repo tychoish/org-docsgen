@@ -95,24 +95,29 @@ does not look like a signature paragraph."
     (seq-remove (lambda (s) (member s '("&optional" "&rest")))
                 (split-string (match-string 1 (string-trim fn-para)) "[ \t]+" t))))
 
-(defun org-docsgen--quote-symbol-refs (text)
-  "Re-render curly-quoted symbol references in TEXT as org code spans.
+(defun org-docsgen--quote-symbol-refs (text &optional doc-symbols current-sym)
+  "Re-render curly-quoted symbol references in TEXT as org links or code spans.
 `substitute-command-keys' has already turned the docstring's \\=' quote
-convention into curly ‘...’ pairs; when the quoted name resolves to a
-bound function, variable, or face, render it as a `~...~' org code span
-instead so it reads as code rather than as scare-quoted prose.
+convention into curly ‘...’ pairs.  When the quoted name resolves to a
+symbol in DOC-SYMBOLS (and is not CURRENT-SYM itself), render it as an
+internal org link [[#name][~name~]].  Otherwise, when the quoted name
+resolves to a bound function, variable, or face, render it as a `~...~'
+org code span instead so it reads as code rather than scare-quoted prose.
 Reads the name out of the whole match (stripping the curly quotes)
-rather than a subexpression, since `match-data' is not reliably valid
-inside a `replace-regexp-in-string' function REP once it calls back out
-to other regexp-using code (e.g. `intern-soft')."
+rather than a subexpression, preserving match-data safety."
   (replace-regexp-in-string
    "‘[^’]+’"
    (lambda (whole)
      (let* ((name (substring whole 1 -1))
             (sym (intern-soft name)))
-       (if (and sym (or (fboundp sym) (boundp sym) (facep sym)))
-           (format "~%s~" name)
-         whole)))
+       (cond
+        ((and doc-symbols (member name doc-symbols))
+         (if (equal name current-sym)
+             (format "~%s~" name)
+           (format "[[#%s][~%s~]]" name name)))
+        ((and sym (or (fboundp sym) (boundp sym) (facep sym)))
+         (format "~%s~" name))
+        (t whole))))
    text t t))
 
 (defun org-docsgen--emphasize-args (text arg-names)
@@ -128,32 +133,118 @@ the docstring prose, per Emacs Lisp docstring convention) collected by
        (lambda (whole) (format "/%s/" whole))
        text t t))))
 
-(defun org-docsgen--default-doc-filter (text arg-names)
+(defun org-docsgen--backtick-snippets (text)
+  "Convert inline backtick-quoted code snippets `...` in TEXT to org `~...~'."
+  (replace-regexp-in-string
+   "`\\([^`\n]+\\)`"
+   (lambda (whole)
+     (let ((inner (substring whole 1 -1)))
+       (if (string-blank-p inner)
+           whole
+         (format "~%s~" inner))))
+   text t t))
+
+(defun org-docsgen--default-doc-filter (text arg-names &optional doc-symbols current-sym)
   "Default `org-docsgen-doc-filter-function': annotate TEXT for org.
-Renders known-symbol quoted references as code spans and italicizes
+Renders known-symbol quoted references as links (when in DOC-SYMBOLS)
+or code spans, formats inline backtick code snippets, and italicizes
 occurrences of ARG-NAMES (see `org-docsgen--quote-symbol-refs' and
 `org-docsgen--emphasize-args')."
-  (org-docsgen--emphasize-args (org-docsgen--quote-symbol-refs text) arg-names))
+  (let* ((with-backticks (org-docsgen--backtick-snippets text))
+         (with-quotes (org-docsgen--quote-symbol-refs with-backticks doc-symbols current-sym)))
+    (org-docsgen--emphasize-args with-quotes arg-names)))
 
 (defcustom org-docsgen-doc-filter-function #'org-docsgen--default-doc-filter
   "Function used to annotate docstring prose for org rendering.
-Called with two arguments, TEXT (a paragraph of already-flowed
-docstring prose, excluding the \"(fn ...)\" signature paragraph) and
-ARG-NAMES (the symbol's formal parameter names, or nil), and must
-return the annotated string.  Set to nil to disable annotation and emit
-docstring prose verbatim.  Override with `org-docsgen-run''s
-`:doc-filter' to use a different filter for one generation run."
+Called with two to four arguments: TEXT (a paragraph of docstring prose),
+ARG-NAMES (the symbol's formal parameter names, or nil), DOC-SYMBOLS
+(optional list of symbol names documented in this run), and CURRENT-SYM
+(optional name of the symbol being documented).  Must return the annotated
+string.  Set to nil to disable annotation and emit docstring prose verbatim.
+Override with `org-docsgen-run''s `:doc-filter' to use a different filter."
   :type '(choice (const :tag "None" nil) function)
   :group 'org-docsgen)
 
-(defun org-docsgen--format-doc (doc &optional doc-filter)
+(defun org-docsgen--call-filter (filter text arg-names doc-symbols current-sym)
+  "Invoke FILTER defensively with TEXT, ARG-NAMES, DOC-SYMBOLS, and CURRENT-SYM."
+  (condition-case nil
+      (funcall filter text arg-names doc-symbols current-sym)
+    (wrong-number-of-arguments
+     (condition-case nil
+         (funcall filter text arg-names doc-symbols)
+       (wrong-number-of-arguments
+        (funcall filter text arg-names))))))
+
+(defun org-docsgen--standalone-sexp-p (str)
+  "Return non-nil if STR is a standalone balanced Elisp form or series of forms."
+  (let ((trimmed (string-trim str)))
+    (when (and (string-prefix-p "(" trimmed)
+               (string-suffix-p ")" trimmed))
+      (condition-case nil
+          (with-temp-buffer
+            (insert trimmed)
+            (goto-char (point-min))
+            (let ((valid t)
+                  (first-sym nil))
+              (while (and valid (not (eobp)))
+                (skip-chars-forward " \t\r\n")
+                (unless (eobp)
+                  (if (looking-at "(")
+                      (let ((form (read (current-buffer))))
+                        (when (and (null first-sym) (consp form) (symbolp (car form)))
+                          (setq first-sym (car form))))
+                    (setq valid nil))))
+              (and valid
+                   (symbolp first-sym)
+                   (or (fboundp first-sym)
+                       (special-form-p first-sym)
+                       (macrop first-sym)
+                       (member (symbol-name first-sym)
+                               '("setq" "setq-local" "setf" "let" "let*" "if" "when" "unless"
+                                 "cond" "pcase" "defun" "defcustom" "defvar" "use-package"
+                                 "require" "provide" "plist-get" "map-elt" "car" "cdr" "cons"
+                                 "list" "concat" "format" "make-hash-table" "cl-loop")))
+                   t)))
+        (error nil)))))
+
+(defun org-docsgen--format-keymap-text (text &optional doc-symbols)
+  "Convert substitute-command-keys keymap text into an Org table.
+Matches Key/Binding lines and formats them as | Key | Binding |."
+  (let* ((lines (split-string text "\n" t))
+         (rows nil))
+    (dolist (line lines)
+      (let ((trimmed (string-trim line)))
+        (cond
+         ((string-match-p "\\`Key[ \t]+Binding\\'" trimmed) nil)
+         ((string-match-p "\\`---+" trimmed) nil)
+         ((string-match "\\`\\([^\t]+\\)\t+\\(.+\\)\\'" trimmed)
+          (let* ((key (string-trim (match-string 1 trimmed)))
+                 (raw-binding (string-trim (match-string 2 trimmed)))
+                 (binding-sym (intern-soft raw-binding))
+                 (binding-str
+                  (cond
+                   ((and doc-symbols (member raw-binding doc-symbols))
+                    (format "[[#%s][~%s~]]" raw-binding raw-binding))
+                   ((and binding-sym (fboundp binding-sym))
+                    (format "~%s~" raw-binding))
+                   (t (format "~%s~" raw-binding)))))
+            (push (cons key binding-str) rows))))))
+    (if rows
+        (concat "| Key | Binding |\n|-----+---------|\n"
+                (mapconcat (lambda (r) (format "| %s | %s |" (car r) (cdr r)))
+                           (nreverse rows) "\n"))
+      text)))
+
+(defun org-docsgen--format-doc (doc &optional doc-filter doc-symbols current-sym)
   "Format DOC string for org output, separating the arglist (fn ...) para.
 DOC is expected to already have docstring escapes (e.g. `\\=' for a literal
 quote) resolved by `substitute-command-keys' via `documentation'/
 `documentation-property'; any that survive are stripped defensively so
 the source-level escaping convention never leaks into the generated org
 text.  DOC-FILTER defaults to `org-docsgen-doc-filter-function' and is
-applied to the prose paragraphs (not the \"(fn ...)\" signature)."
+applied to the prose paragraphs (not the \"(fn ...)\" signature).
+DOC-SYMBOLS is an optional list of symbol names documented in this run,
+used for cross-reference linking.  CURRENT-SYM is the symbol being documented."
   (let* ((doc (replace-regexp-in-string "\\\\=\\(.\\)" "\\1" doc))
          (paras (split-string doc "\n\n" t))
          (fn-para (seq-find (lambda (p) (string-match "\\`(fn " (string-trim p))) paras))
@@ -167,10 +258,21 @@ applied to the prose paragraphs (not the \"(fn ...)\" signature)."
                       (when rest-paras
                         (mapconcat
                          (lambda (para)
-                           (let ((flowed (if (string-match "\\`[ \t]" para)
-                                              para
-                                            (mapconcat #'string-trim (split-string para "\n" t) " "))))
-                             (if filter (funcall filter flowed arg-names) flowed)))
+                           (let ((trimmed (string-trim para)))
+                             (cond
+                              ((string-match-p "\\(?:\\`\\|\n\\)Key[ \t]+Binding" para)
+                               (org-docsgen--format-keymap-text para doc-symbols))
+                              ((string-prefix-p "|" trimmed)
+                               para)
+                              ((org-docsgen--standalone-sexp-p para)
+                               (format "#+BEGIN_SRC emacs-lisp\n%s\n#+END_SRC" trimmed))
+                              ((string-match "\\````\\(?:[a-zA-Z-]+\\)?\n\\([[:ascii:][:nonascii:]]*?\\)\n```\\'" trimmed)
+                               (format "#+BEGIN_SRC emacs-lisp\n%s\n#+END_SRC" (match-string 1 trimmed)))
+                              ((string-match-p "\\`[ \t]" para)
+                               (if filter (org-docsgen--call-filter filter para arg-names doc-symbols current-sym) para))
+                              (t
+                               (let ((flowed (mapconcat #'string-trim (split-string para "\n" t) " ")))
+                                 (if filter (org-docsgen--call-filter filter flowed arg-names doc-symbols current-sym) flowed))))))
                          rest-paras "\n\n"))))
                "\n\n")))
 
@@ -243,13 +345,14 @@ If nil, do not include implementation links."
 
 (advice-add 'org-link-open-as-file :around #'org-docsgen--file-link-github-line-support)
 
-(defun org-docsgen--format-sym (name kind heading &optional doc-filter file line link-impl link-style)
+(defun org-docsgen--format-sym (name kind heading &optional doc-filter file line link-impl link-style doc-symbols)
   "Format a single symbol NAME of KIND under HEADING.
 DOC-FILTER is passed through to `org-docsgen--format-doc'.
 FILE and LINE, if non-nil, provide the source implementation location.
 LINK-IMPL controls whether to emit implementation links (defaults to
 `org-docsgen-link-implementation').
-LINK-STYLE controls the link format (defaults to `org-docsgen-link-style')."
+LINK-STYLE controls the link format (defaults to `org-docsgen-link-style').
+DOC-SYMBOLS is an optional list of symbol names documented in this run."
   (let* ((sym (intern name))
          (fn-p (fboundp sym))
          (var-p (and (not fn-p) (boundp sym)))
@@ -289,7 +392,7 @@ LINK-STYLE controls the link format (defaults to `org-docsgen-link-style')."
             (if tag (concat " " tag) "")
             name
             (or impl-line "")
-            (if doc (org-docsgen--format-doc doc doc-filter) "*no docstring*"))))
+            (if doc (org-docsgen--format-doc doc doc-filter doc-symbols name) "*no docstring*"))))
 
 (defun org-docsgen--include-p (name kind autoload-p nil-init-p scope include-kinds namespace)
   "Return non-nil when NAME/KIND should be included in the output.
@@ -317,91 +420,122 @@ SCOPE, INCLUDE-KINDS, NAMESPACE come from `org-docsgen-run'."
              (and (eq scope 'autoloaded) autoload-p)
              (eq scope 'interactive))))))
 
+(defun org-docsgen--extract-def (form)
+  "Extract (SYM-NAME KIND NIL-INIT) from FORM, or nil if not a definition."
+  (when (consp form)
+    (let* ((head (car form))
+           (head-str (and (symbolp head) (symbol-name head)))
+           (kind (and head-str (org-docsgen--defkind head-str))))
+      (when kind
+        (let* ((raw-name (cadr form))
+               (sym-name
+                (cond
+                 ((symbolp raw-name) (symbol-name raw-name))
+                 ((and (consp raw-name) (eq (car raw-name) 'quote) (symbolp (cadr raw-name)))
+                  (symbol-name (cadr raw-name)))
+                 ((and (consp raw-name) (symbolp (car raw-name)))
+                  (symbol-name (car raw-name)))
+                 ((stringp raw-name) raw-name)
+                 (t nil)))
+               (nil-init
+                (and (memq kind '(variable custom))
+                     (cdr (cdr form))
+                     (null (nth 2 form)))))
+          (when sym-name
+            (list sym-name kind nil-init)))))))
+
+(defun org-docsgen--forms-in-form (form)
+  "Return sub-forms from wrapper FORM like `progn', `eval-and-compile', or `when'."
+  (when (consp form)
+    (cond
+     ((memq (car form) '(progn eval-and-compile eval-when-compile))
+      (cdr form))
+     ((memq (car form) '(when unless))
+      (cddr form))
+     (t nil))))
+
+(defun org-docsgen--collect-file-sections (el-file section-style scope include-kinds namespace)
+  "Parse EL-FILE using real Elisp reader and return sections alist."
+  (let (sections current-section current-syms after-ruler autoload-next)
+    (with-temp-buffer
+      (insert-file-contents el-file)
+      (goto-char (point-min))
+      (while (not (eobp))
+        (skip-chars-forward " \t\r\n")
+        (cond
+         ((eobp) nil)
+         ;; Line comments:
+         ((looking-at ";")
+          (let ((line (buffer-substring-no-properties
+                       (line-beginning-position) (line-end-position))))
+            (cond
+             ((and (eq section-style 'ruler) (string-match "^;\\{10,\\}" line))
+              (when current-syms
+                (push (cons current-section (nreverse current-syms)) sections))
+              (setq current-section nil current-syms nil after-ruler t))
+             ((and (eq section-style 'ruler) after-ruler (string-match "^;; \\(.+\\)" line))
+              (setq current-section (org-docsgen--section-name (match-string 1 line))
+                    after-ruler nil))
+             ((and (eq section-style 'triple-semi)
+                   (string-match "^;\\{3,4\\} +\\([A-Za-z][^:\n]+\\)$" line)
+                   (not (member (match-string 1 line) '("Commentary" "Code"))))
+              (when current-syms
+                (push (cons current-section (nreverse current-syms)) sections))
+              (setq current-section (capitalize (string-trim (match-string 1 line)))
+                    current-syms nil
+                    autoload-next nil))
+             ((string-match "^;;;###autoload" line)
+              (setq autoload-next t)))
+            (forward-line 1)))
+         ;; Sexp form:
+         ((looking-at "(")
+          (let ((line-num (line-number-at-pos (point)))
+                (start-pos (point)))
+            (condition-case _err
+                (let ((form (read (current-buffer))))
+                  (letrec ((process
+                            (lambda (f line-no)
+                              (if-let* ((def (org-docsgen--extract-def f)))
+                                  (let ((sym-name (nth 0 def))
+                                        (kind (nth 1 def))
+                                        (nil-init (nth 2 def)))
+                                    (when (org-docsgen--include-p sym-name kind autoload-next nil-init
+                                                                 scope include-kinds namespace)
+                                      (push (list sym-name kind el-file line-no) current-syms)))
+                                (dolist (sub (org-docsgen--forms-in-form f))
+                                  (funcall process sub line-no))))))
+                    (funcall process form line-num))
+                  (setq autoload-next nil))
+              (error
+               (goto-char start-pos)
+               (unless (ignore-errors (forward-sexp 1) t)
+                 (forward-line 1))
+               (setq autoload-next nil)))))
+         (t
+          (forward-line 1))))
+      (when current-syms
+        (push (cons current-section (nreverse current-syms)) sections)))
+    (nreverse sections)))
+
+(defun org-docsgen--collect-forms (el-files section-style scope include-kinds namespace)
+  "Collect sections from EL-FILES using real reader and SECTION-STYLE."
+  (let (all-sections)
+    (seq-do
+     (lambda (f)
+       (let ((file-secs (org-docsgen--collect-file-sections f section-style scope include-kinds namespace)))
+         (setq all-sections (append all-sections file-secs))))
+     el-files)
+    all-sections))
+
 (defun org-docsgen--collect-ruler (el-files scope include-kinds namespace)
   "Collect sections from EL-FILES using long ;;;;... ruler + ;; Name delimiters.
 Returns an alist of (SECTION-NAME-OR-NIL . SYMS) in source order."
-  (let (sections current-section current-syms after-ruler autoload-next (line-num 0))
-    (seq-do
-     (lambda (el-file)
-       (setq line-num 0)
-       (with-temp-buffer
-         (insert-file-contents el-file)
-         (goto-char (point-min))
-         (while (not (eobp))
-           (setq line-num (1+ line-num))
-           (let ((line (buffer-substring-no-properties
-                        (line-beginning-position) (line-end-position))))
-             (cond
-              ((string-match "^;\\{10,\\}" line)
-               (when current-syms
-                 (push (cons current-section (nreverse current-syms)) sections))
-               (setq current-section nil current-syms nil after-ruler t))
-              ((and after-ruler (string-match "^;; \\(.+\\)" line))
-               (setq current-section (org-docsgen--section-name (match-string 1 line))
-                     after-ruler nil))
-              ((string-match "^;;;###autoload" line)
-               (setq autoload-next t))
-              ((string-match "^[ \t]*(\\(?:cl-\\|transient-\\)?\\(def[a-z-]+\\|define-[a-z-]+\\|transient-define-[a-z-]+\\) +'?\\([^ ()]+\\)\\( nil\\b\\)?" line)
-               (let* ((def-kw (match-string 1 line))
-                      (sym-name (match-string 2 line))
-                      (nil-init (not (null (match-string 3 line))))
-                      (kind (org-docsgen--defkind def-kw)))
-                 (when (and kind
-                            (org-docsgen--include-p sym-name kind autoload-next nil-init
-                                                    scope include-kinds namespace))
-                   (push (list sym-name kind el-file line-num) current-syms))
-                 (setq autoload-next nil)))
-              ((not (string-empty-p (string-trim line)))
-               (setq autoload-next nil))))
-           (forward-line 1)))
-       (when current-syms
-         (push (cons current-section (nreverse current-syms)) sections))
-       (setq current-section nil current-syms nil after-ruler nil autoload-next nil))
-     el-files)
-    (nreverse sections)))
+  (org-docsgen--collect-forms el-files 'ruler scope include-kinds namespace))
 
 (defun org-docsgen--collect-triple-semi (el-files scope include-kinds namespace)
   "Collect sections from EL-FILES using ;;; Section Name delimiters.
 Returns an alist of (SECTION-NAME-OR-NIL . SYMS) in source order."
-  (let (sections current-section current-syms autoload-next (line-num 0))
-    (seq-do
-     (lambda (el-file)
-       (setq line-num 0)
-       (with-temp-buffer
-         (insert-file-contents el-file)
-         (goto-char (point-min))
-         (while (not (eobp))
-           (setq line-num (1+ line-num))
-           (let ((line (buffer-substring-no-properties
-                        (line-beginning-position) (line-end-position))))
-             (cond
-              ((and (string-match "^;\\{3,4\\} +\\([A-Za-z][^:\\n]+\\)$" line)
-                    (not (member (match-string 1 line) '("Commentary" "Code"))))
-               (when current-syms
-                 (push (cons current-section (nreverse current-syms)) sections))
-               (setq current-section (capitalize (string-trim (match-string 1 line)))
-                     current-syms nil
-                     autoload-next nil))
-              ((string-match "^;;;###autoload" line)
-               (setq autoload-next t))
-              ((string-match "^[ \t]*(\\(?:cl-\\|transient-\\)?\\(def[a-z-]+\\|define-[a-z-]+\\|transient-define-[a-z-]+\\) +'?\\([^ ()]+\\)\\( nil\\b\\)?" line)
-               (let* ((def-kw (match-string 1 line))
-                      (sym-name (match-string 2 line))
-                      (nil-init (not (null (match-string 3 line))))
-                      (kind (org-docsgen--defkind def-kw)))
-                 (when (and kind
-                            (org-docsgen--include-p sym-name kind autoload-next nil-init
-                                                    scope include-kinds namespace))
-                   (push (list sym-name kind el-file line-num) current-syms))
-                 (setq autoload-next nil)))
-              ((not (string-empty-p (string-trim line)))
-               (setq autoload-next nil))))
-           (forward-line 1)))
-       (when current-syms
-         (push (cons current-section (nreverse current-syms)) sections))
-       (setq current-section nil current-syms nil autoload-next nil))
-     el-files)
-    (nreverse sections)))
+  (org-docsgen--collect-forms el-files 'triple-semi scope include-kinds namespace))
 
 (defun org-docsgen--partition-by-groups (files group-spec)
   "Partition FILES into (GROUP-NAME . GROUP-FILES) based on GROUP-SPEC.
@@ -456,14 +590,15 @@ GROUP-SPEC can be:
    (t
     (list (cons nil files)))))
 
-(defun org-docsgen--emit (sections scope level &optional doc-filter link-impl link-style)
+(defun org-docsgen--emit (sections scope level &optional doc-filter link-impl link-style doc-symbols)
   "Emit SECTIONS as org output via `princ' at heading depth relative to LEVEL.
 Section headings are emitted at LEVEL+1; symbol headings at LEVEL+2.
 When there are zero or one named sections the section heading is suppressed
 and symbols are emitted at LEVEL+1 instead.  DOC-FILTER is passed through
 to `org-docsgen--format-sym'.  LINK-IMPL controls whether to emit
 implementation links.
-LINK-STYLE controls the link URI format."
+LINK-STYLE controls the link URI format.
+DOC-SYMBOLS is an optional list of all symbol names documented in this run."
   (let* ((named-sections (seq-filter #'car sections))
          (flat-p (<= (length named-sections) 1))
          (section-h (org-docsgen--heading (1+ level)))
@@ -479,9 +614,17 @@ LINK-STYLE controls the link URI format."
              (princ (format "%s%s\n\n" section-h heading)))
            (seq-do (lambda (entry)
                      (princ (org-docsgen--format-sym (nth 0 entry) (nth 1 entry) sym-h doc-filter
-                                                     (nth 2 entry) (nth 3 entry) link-impl link-style)))
+                                                     (nth 2 entry) (nth 3 entry) link-impl link-style
+                                                     doc-symbols)))
                    syms))))
      sections)))
+
+(defun org-docsgen-to-markdown (org-string)
+  "Convert ORG-STRING documentation to Markdown format using `ox-md'."
+  (require 'ox-md nil t)
+  (if (fboundp 'org-export-string-as)
+      (org-export-string-as org-string 'md t)
+    org-string))
 
 ;;;###autoload
 (cl-defun org-docsgen-run (&key
@@ -493,7 +636,8 @@ LINK-STYLE controls the link URI format."
                             group-by
                             (doc-filter :default)
                             (link-impl t)
-                            (link-style 'org))
+                            (link-style 'org)
+                            (output-format 'org))
   "Generate org-mode API documentation and princ it to stdout.
 
 EL-FILES is a list of .el paths to document; defaults to all non-test .el
@@ -517,7 +661,9 @@ SECTION-STYLE is `ruler' (default: long ;;;;... lines) or `triple-semi'
 \(;;; Section Name headers used by agent-shell-queue).
 
 DOC-FILTER overrides `org-docsgen-doc-filter-function' for this run;
-pass nil to emit docstring prose verbatim, unannotated."
+pass nil to emit docstring prose verbatim, unannotated.
+
+OUTPUT-FORMAT specifies output syntax: `org' (default) or `markdown'/`md'."
   (let ((level (org-docsgen--current-level))
         (doc-filter (if (eq doc-filter :default) org-docsgen-doc-filter-function doc-filter)))
     (org-docsgen--clear-subtree)
@@ -529,34 +675,60 @@ pass nil to emit docstring prose verbatim, unannotated."
       ;; Buffer the whole body and trim trailing blank lines: each entry ends
       ;; in "\n\n" for spacing between entries, which would otherwise leave a
       ;; dangling blank line (or more) after the last one.
-      (princ
-       (concat
-        (string-trim-right
-         (with-output-to-string
-           (if (listp scope)
-               (seq-do (lambda (name)
-                         (princ (org-docsgen--format-sym name 'function
-                                                         (org-docsgen--heading (1+ level))
-                                                         doc-filter nil nil link-impl link-style)))
-                       scope)
-             (if group-by
-                 (let ((groups (org-docsgen--partition-by-groups files group-by)))
-                   (seq-do
-                    (lambda (grp)
-                      (let* ((grp-name (car grp))
-                             (grp-files (cdr grp))
-                             (sections (if (eq section-style 'triple-semi)
-                                           (org-docsgen--collect-triple-semi grp-files scope include-kinds namespace)
-                                         (org-docsgen--collect-ruler grp-files scope include-kinds namespace))))
-                        (when sections
-                          (when grp-name
-                            (princ (format "%s%s\n\n" (org-docsgen--heading (1+ level)) grp-name)))
-                          (org-docsgen--emit sections scope (if grp-name (1+ level) level) doc-filter link-impl link-style))))
-                    groups))
-               (let ((sections (if (eq section-style 'triple-semi)
-                                   (org-docsgen--collect-triple-semi files scope include-kinds namespace)
-                                 (org-docsgen--collect-ruler files scope include-kinds namespace))))
-                 (org-docsgen--emit sections scope level doc-filter link-impl link-style)))))))))))
+      (let ((body
+             (string-trim-right
+              (with-output-to-string
+                (if (listp scope)
+                    (let ((doc-symbols (copy-sequence scope)))
+                      (seq-do (lambda (name)
+                                (princ (org-docsgen--format-sym name 'function
+                                                                (org-docsgen--heading (1+ level))
+                                                                doc-filter nil nil link-impl link-style
+                                                                doc-symbols)))
+                              scope))
+                  (if group-by
+                      (let* ((groups (org-docsgen--partition-by-groups files group-by))
+                             (group-data
+                              (mapcar
+                               (lambda (grp)
+                                 (let* ((grp-name (car grp))
+                                        (grp-files (cdr grp))
+                                        (sections (if (eq section-style 'triple-semi)
+                                                      (org-docsgen--collect-triple-semi grp-files scope include-kinds namespace)
+                                                    (org-docsgen--collect-ruler grp-files scope include-kinds namespace))))
+                                   (list grp-name grp-files sections)))
+                               groups))
+                             (doc-symbols
+                              (let (syms)
+                                (dolist (item group-data)
+                                  (dolist (sec (nth 2 item))
+                                    (dolist (entry (cdr sec))
+                                      (push (car entry) syms))))
+                                (nreverse syms))))
+                        (seq-do
+                         (lambda (item)
+                           (let ((grp-name (nth 0 item))
+                                 (sections (nth 2 item)))
+                             (when sections
+                               (when grp-name
+                                 (princ (format "%s%s\n\n" (org-docsgen--heading (1+ level)) grp-name)))
+                               (org-docsgen--emit sections scope (if grp-name (1+ level) level)
+                                                  doc-filter link-impl link-style doc-symbols))))
+                         group-data))
+                    (let* ((sections (if (eq section-style 'triple-semi)
+                                        (org-docsgen--collect-triple-semi files scope include-kinds namespace)
+                                      (org-docsgen--collect-ruler files scope include-kinds namespace)))
+                           (doc-symbols
+                            (let (syms)
+                              (dolist (sec sections)
+                                (dolist (entry (cdr sec))
+                                  (push (car entry) syms)))
+                              (nreverse syms))))
+                      (org-docsgen--emit sections scope level doc-filter link-impl link-style doc-symbols))))))))
+        (princ
+         (if (memq output-format '(md markdown))
+             (org-docsgen-to-markdown body)
+           body))))))
 
 (defun org-docsgen--src-block-elisp-p ()
   "Return non-nil when point is inside an emacs-lisp source block."
