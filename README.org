@@ -44,6 +44,7 @@ Key capabilities include:
   - [[#embedding-in-org-files][Embedding in Org Files]]
   - [[#regenerating-documentation][Regenerating Documentation]]
   - [[#automated-regeneration-and-tooling][Automated Regeneration and Tooling]]
+  - [[#exporting-manuals-and-task-guides][Exporting Manuals and Task Guides]]
 - [[#api-reference][API Reference]]
   - [[#org-docsgen-dwim][org-docsgen-dwim]]
   - [[#org-docsgen-regenerate-dwim][org-docsgen-regenerate-dwim]]
@@ -200,6 +201,46 @@ via Emacs batch mode or ~emacsclient~:
 #+BEGIN_SRC sh
 emacsclient --eval '(org-docsgen-regenerate-file "README.org")'
 #+END_SRC
+
+** Exporting Manuals and Task Guides
+:PROPERTIES:
+:CUSTOM_ID: exporting-manuals-and-task-guides
+:END:
+
+Keep a manual as one Org document and mark chapters that should also appear
+as standalone GitHub guides with standard Org export properties:
+
+#+begin_example
+* Reviewing Changes
+:PROPERTIES:
+:EXPORT_FILE_NAME: guides/review.org
+:END:
+Review the proposals before applying them.
+#+end_example
+
+Paths are relative to the source document.  Export the selected subtrees with:
+
+#+begin_src emacs-lisp
+(require 'org-docsgen-export)
+(org-docsgen-export-guides "docs/manual.org")
+#+end_src
+
+Exports omit timestamps and authors, never evaluate Babel blocks, and rebase
+file links and references to other chapters.  Each guide links back to the
+source document.  Pass a non-nil second argument to check freshness without
+writing files; a missing or changed guide signals an error.
+
+Build Texinfo, an unsplit Info manual, and its directory index with:
+
+#+begin_src emacs-lisp
+(org-docsgen-export-info "docs/manual.org" "dist/")
+#+end_src
+
+This requires ~makeinfo~ and ~install-info~, respects ~TEXINFO_FILENAME~, and
+reports compiler failures.  For package archives, ELPAish's ~:info-files~
+recipe continues to generate and bundle Info manuals.  CI can use
+~tychoish/elisp-ci/docs@main~ to check guides and build Info from the same
+source.  These functions can also be called from an Org Babel block.
 
 * API Reference
 :PROPERTIES:

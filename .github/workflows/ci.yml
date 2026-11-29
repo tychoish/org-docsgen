@@ -11,6 +11,8 @@ concurrency:
 
 jobs:
   test:
+    env:
+      ELISP_CI_ELPAISH: "true"
     runs-on: ubuntu-latest
     container: silex/emacs:${{ matrix.emacs-version }}-ci
     timeout-minutes: 5
@@ -24,6 +26,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
+
+      - name: Ensure Texinfo Tools
+        uses: tychoish/elisp-ci/texinfo@main
 
       - name: Lint Source Code
         uses: tychoish/elisp-ci/lint@v0.1.0
