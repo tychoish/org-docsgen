@@ -64,6 +64,23 @@
   (should (null (org-docsgen--fn-arg-names nil)))
   (should (null (org-docsgen--fn-arg-names "Just a regular paragraph."))))
 
+(ert-deftest org-docsgen-test-fn-arg-names-surrounding-whitespace ()
+  "Trim signatures before matching so whitespace cannot clobber match data."
+  (should (equal (org-docsgen--fn-arg-names
+                  "\n(fn magit-dash-repo-gh-account X)\n")
+                 '("magit-dash-repo-gh-account" "X")))
+  (should (equal (org-docsgen--fn-arg-names
+                  " \t(fn FOO &optional BAR &rest REST) \t")
+                 '("FOO" "BAR" "REST"))))
+
+(ert-deftest org-docsgen-test-format-doc-signature-leading-newline ()
+  "Format a signature separated from its prose by extra blank lines."
+  (let ((formatted (org-docsgen--format-doc
+                    "Accessor documentation.\n\n\n(fn magit-dash-repo-gh-account X)")))
+    (should (string-match-p
+             (regexp-quote ": (fn magit-dash-repo-gh-account X)") formatted))
+    (should (string-match-p "Accessor documentation" formatted))))
+
 (ert-deftest org-docsgen-test-quote-symbol-refs ()
   "Test `org-docsgen--quote-symbol-refs' renders bound symbols as code spans."
   (let ((text "Use ‘car’ and ‘nonexistent-fake-symbol-xyz’ here."))

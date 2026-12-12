@@ -91,9 +91,10 @@ like `:kind vc' that error if actually evaluated via `load')."
   "Return the formal argument names in FN-PARA, a \"(fn ARG...)\" string.
 Drops `&optional'/`&rest' markers.  Returns nil when FN-PARA is nil or
 does not look like a signature paragraph."
-  (when (and fn-para (string-match "\\`(fn \\(.*\\))\\'" (string-trim fn-para)))
+  (when-let* ((signature (and fn-para (string-trim fn-para)))
+              ((string-match "\\`(fn \\(.*\\))\\'" signature)))
     (seq-remove (lambda (s) (member s '("&optional" "&rest")))
-                (split-string (match-string 1 (string-trim fn-para)) "[ \t]+" t))))
+                (split-string (match-string 1 signature) "[ \t]+" t))))
 
 (defun org-docsgen--quote-symbol-refs (text &optional doc-symbols current-sym)
   "Re-render curly-quoted symbol references in TEXT as org links or code spans.
